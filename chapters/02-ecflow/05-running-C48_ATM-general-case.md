@@ -58,7 +58,7 @@ xterm &    # a small terminal window should appear on your screen
 ```bash
 # Check you are on Ursa
 hostname
-# Expected: ulogin01 or similar
+# Expected: ufe01 or similar
 
 # Navigate to your workspace
 cd /scratch3/NCEPDEV/global/${USER}
@@ -110,6 +110,9 @@ echo "ECF_HOME   = ${ECF_HOME}"
 echo "HOMEglobal = ${HOMEglobal}"
 ecflow_client --ping   # should say "ping ... succeeded"
 ```
+
+If `ecflow_client --ping` fails, go to [section 2](#2-ecflow-server)
+to start the server first, then come back here.
 
 ## 2. ecFlow Server
 
@@ -212,16 +215,29 @@ export ECF_PORT=$(( $(id -u) + 1500 ))
 export ECF_HOST=uecflow01
 export ECF_HOME=/scratch3/NCEPDEV/global/${USER}/ecflow
 export HOMEglobal=/scratch3/NCEPDEV/global/${USER}/global-workflow  # adjust to your clone path
+export MACHINE_ID=URSA  # prevent misdetection on ufe nodes
 
 # 3. Verify the server is alive (must have been started on uecflow01)
 ecflow_client --ping
 ```
 
+If the ping fails, start the server per
+[section 2](#2-ecflow-server) before continuing.
+
 ### Run a case
 
 ```bash
 cd ${HOMEglobal}
+
+# Quick start (all defaults)
 python3 dev/workflow/ecflow/c48_atm_ecflow.py
+
+# Or with custom paths
+python3 dev/workflow/ecflow/c48_atm_ecflow.py \
+    --pslot my_C48_test \
+    --comroot /scratch4/NCEPDEV/stmp/${USER}/COMROOT \
+    --expdir /scratch3/NCEPDEV/global/${USER}/EXPDIR \
+    --stmp /scratch4/NCEPDEV/stmp/${USER}
 ```
 
 Answer `y` to the cleanup and delete prompts. The suite starts
@@ -273,6 +289,7 @@ ecflow_client --delete=force yes /C48_ATM_ecflow
 # Optionally remove the experiment directories
 rm -rf ${RUNTESTS}/EXPDIR/C48_ATM_ecflow
 rm -rf ${RUNTESTS}/COMROOT/C48_ATM_ecflow
+rm -rf ${STMP}/RUNDIRS/C48_ATM_ecflow
 ```
 
 ### Update .ecf scripts after editing (without regenerating)
@@ -371,6 +388,48 @@ ls ${COMROOT}/C48_ATM_ecflow/logs/
 ecflow_client --force=queued /C48_ATM_ecflow/gfs/2021032312/fcst
 ```
 
+### Resume a partial run (keep previous output)
+
+If a run failed partway through and you want to reuse the existing
+output data (COMROOT, RUNDIRS) rather than starting from scratch:
+
+**CLI approach:**
+
+```bash
+# 1. Reload the .def — say "no" to cleaning EXPDIR/COMROOT
+#    so previous output is preserved, then "yes" to replace the suite
+python3 dev/workflow/ecflow/c48_atm_ecflow.py
+
+# 2. Suspend the suite before beginning so nothing auto-runs
+ecflow_client --suspend /C48_ATM_ecflow
+
+# 3. Begin the suite (all tasks go to "queued" but stay held)
+ecflow_client --begin=C48_ATM_ecflow
+
+# 4. Mark tasks that already completed successfully
+ecflow_client --force=complete /C48_ATM_ecflow/gfs/2021032312/init/stage_ic
+ecflow_client --force=complete /C48_ATM_ecflow/gfs/2021032312/forecast/fcst
+# ... repeat for each task that finished in the previous run
+
+# 5. Resume — remaining tasks will run based on their triggers
+ecflow_client --resume /C48_ATM_ecflow
+```
+
+**ecflow_ui approach:**
+
+1. Load the `.def` as above (say "no" to cleanup)
+2. In ecflow_ui, right-click the suite → **Suspend**
+3. Click **Begin** on the suite
+4. For each task that already completed: right-click →
+   **Force** → **Complete**
+5. Right-click the suite → **Resume**
+
+The CLI and ecflow_ui approaches can be combined — for example,
+load and begin from the command line, then mark completed tasks
+in the GUI where the suite tree makes it easier to see what ran.
+The trigger logic will pick up from where the previous run left
+off, running only the tasks whose dependencies are now satisfied.
+
 ### Suspend / resume the suite
 
 ```bash
@@ -385,6 +444,17 @@ ecflow_client --suspend /C48_ATM_ecflow
 ecflow_client --kill /C48_ATM_ecflow
 sleep 5
 ecflow_client --delete=force yes /C48_ATM_ecflow
+```
+
+### Cancel Slurm jobs
+
+```bash
+# Cancel a specific job by ID (get the ID from squeue)
+squeue -u ${USER}
+scancel <job_id>
+
+# Cancel all your running jobs at once
+scancel -u ${USER}
 ```
 
 ### Update .ecf scripts without regenerating the .def
@@ -487,6 +557,24 @@ Common causes:
 - J-Job script not found (HOMEglobal path wrong)
 - File permissions
 
+### Jinja2 or other Python imports not found
+
+```
+ModuleNotFoundError: No module named 'jinja2'
+```
+
+**Fix:** The workflow's Python dependencies (Jinja2, PyYAML, etc.)
+are provided by the build modules. Load them before running any
+ecFlow or setup script:
+```bash
+module use ${HOMEglobal}/modulefiles
+module load module_gwsetup.ursa
+```
+
+If `module_gwsetup.ursa` is not available, load the stack that was
+used to build the workflow (e.g. `module load intel`, `module load
+spack-stack`) — the exact modules depend on your build.
+
 ### METplus or archive tasks appear when they shouldn't
 
 If `metp` or `arch_tars` show up in the suite despite being
@@ -542,10 +630,7 @@ Output:      {pslot}.def + ecf_scripts/
                               │
 Server:      ecflow_client --load / --begin
                               │
-Execution:   .ecf scripts ──► head.h + envir.h + J-Job + tail.h
+Execution:   .ecf scripts ──► #SBATCH + head.h + envir.h + J-Job + tail.h
                               │
-Submission:  ecf_sbatch.sh sources config.resources for Slurm flags
+Submission:  sbatch runs the preprocessed .job (#SBATCH directives baked into .ecf)
 ```
-
-For a detailed comparison with Rocoto, see
-`.kiro/specs/feature-ecflow-c48-atm/ecflow-process-trace.md`.
